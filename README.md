@@ -21,17 +21,21 @@ and personal records.
   so answers are fast, work offline and don't hammer Garmin. Each table has typed columns
   in friendly units (km, min, h, kg) **plus the untouched Garmin JSON in `raw`**, so any
   field without its own column is still reachable with `json_extract(raw, '$.field')`.
-- **Incremental sync.** Each dataset remembers what it has fetched. A normal sync re-reads
-  the last 3 days (Garmin fills sleep/HRV in late) up to today. Backfills go in 28-day
-  chunks with a pause between requests, saving progress after each chunk, so a
-  rate-limited run just resumes next time.
+- **Syncs itself.** While Claude is open, the server syncs in the background every 15
+  minutes. Each run first re-reads the last 3 days (Garmin fills in sleep and HRV late), then
+  goes back in time toward your first activity until every year is cached. Requests go in
+  28-day chunks with a pause between them, and progress is saved after each chunk, so
+  quitting Claude or hitting Garmin's rate limit just means the next run picks up where this
+  one stopped. A file lock keeps Claude Desktop and Claude Code from syncing at the same time.
 - **Three tool families**, plus raw SQL for anything they don't cover:
   - *Query*: `list_activities`, `get_activity`, `query_metric`, `run_sql` (read-only)
   - *Trends & records*: `analyze_trend`, `compare_periods`, `personal_records`
   - *Visualize* (PNG returned inline, also saved to `~/.garmin-mcp/charts`):
     `plot_metrics`, `plot_activity_calendar`, `plot_activity_breakdown`,
     `compare_periods(chart=true)`
-  - *Housekeeping*: `sync_garmin`, `data_overview`
+  - *Dashboard*: `show_dashboard`, an interactive view of every stat inside Claude (see below)
+  - *Housekeeping*: `data_overview` (includes sync status), `sync_garmin` (sync right now;
+    normally not needed)
   - *Prompts*: `weekly_review`, `training_block_report`
 
 ### What gets synced
@@ -72,17 +76,23 @@ uv sync
 uv run garmin-mcp login
 ```
 
-**2. Backfill your history.** Start with a year, then go further back if you want:
+**2. That's it for data.** Once you're logged in, the server keeps the cache current on its
+own whenever Claude is open: recent days within a minute, then every year back to your
+first activity in the background. Several years can take an hour or so the first time. To
+load everything now instead (or while Claude is closed):
 
 ```bash
-uv run garmin-mcp sync --since 2025-01-01
+uv run garmin-mcp sync --all
 ```
+
+To see what's cached and how far the history has loaded:
 
 ```bash
 uv run garmin-mcp status
 ```
 
-If Garmin rate-limits a long backfill, wait a while and run the same command again; it resumes.
+If Garmin rate-limits a long run, it stops and resumes later on its own; the command can
+also simply be run again.
 
 **3. Connect it to Claude.**
 
@@ -114,6 +124,34 @@ Then ask things like:
 - "What are my PRs, and when was my biggest week?"
 - "Which month did I sleep best, and did my HRV follow?"
 
+### Interactive dashboard in Claude
+
+Ask "show my Garmin dashboard" (optionally "for running, last year, by month"). In Claude
+Desktop's chat this opens an interactive dashboard in the conversation, built as an
+[MCP App](https://modelcontextprotocol.io/extensions/apps/overview):
+
+- **Overview**: headline numbers vs the previous period, a year-long training calendar,
+  distance, resting HR, sleep and HRV
+- **Training**: distance and time per day/week/month, pace (or speed for rides), activity
+  mix, and a sortable list of workouts
+- **Health**: resting HR, HRV, sleep, sleep score, steps, Body Battery, stress, intensity
+  minutes, weight, VO2 max, training readiness
+- **Records**: Garmin PRs plus all-time bests
+- Date range (30D to All), day/week/month grouping, an activity filter, hover values, and a
+  table view on every chart; follows Claude's light/dark theme
+- **Ask Claude**: type a question, pick a suggested one, or click a bar, point or calendar
+  day and choose "Ask Claude about this week". The question goes into the chat with the
+  current view attached, and Claude answers there using the Garmin tools. The dashboard
+  also tells Claude what you're looking at, so "why did this drop?" typed in the normal
+  chat box works too
+- Shows when data last synced and how much history has loaded; a **Refresh** button lights
+  up when new data has arrived
+
+The page pulls your data through `dashboard_data`, a tool only the page can call, so the
+history doesn't go into Claude's context. Claude Code and other clients without MCP Apps
+get a text summary and a static overview image instead. After changing the server, quit
+and reopen Claude Desktop so it reloads it.
+
 ### Try it without a Garmin account
 
 ```bash
@@ -132,6 +170,7 @@ Settings come from the environment or a `.env` in the project root (see `.env.ex
 | `GARMIN_TOKENSTORE` | `~/.garminconnect` | saved login tokens |
 | `GARMIN_MCP_DB` | `~/.garmin-mcp/garmin.db` | local cache |
 | `GARMIN_MCP_CHARTS` | `~/.garmin-mcp/charts` | saved chart PNGs |
+| `GARMIN_MCP_SYNC_MINUTES` | `15` | background sync interval while the server runs; `0` turns it off |
 | `GARMIN_EMAIL` / `GARMIN_PASSWORD` | unset | only read by `login`; prompting is safer |
 
 ## Privacy
@@ -146,16 +185,17 @@ refuses writes, `ATTACH` and `PRAGMA`.
 uv run pytest
 ```
 
-Layout: `src/garmin_mcp/` holds `client.py` (auth), `sync.py` (fetch + JSON→row extractors),
+Layout: `src/garmin_mcp/` holds `client.py` (auth), `sync.py` (fetch + JSON→row extractors,
+history backfill), `autosync.py` (background sync, lock, status),
 `db.py` (schema, read-only SQL), `analytics.py` (metrics, trends, records), `charts.py`
-(matplotlib), `server.py` (MCP tools), and `demo.py` (synthetic data).
+(matplotlib), `dashboard.py` + `dashboard_app.html` (the MCP App), `server.py` (MCP tools),
+and `demo.py` (synthetic data).
 
 ## Next steps
 
 - [ ] First real sync: check the extractors against your actual Garmin JSON (some field
       names were inferred and are read defensively; anything missed is still in `raw`)
-- [ ] Interactive dashboard as an MCP App (the SDK ships `mcp.server.apps`), so charts
-      can be filtered and hovered inside Claude
 - [ ] Per-activity detail: laps, splits, HR zones, and FIT downloads for second-by-second data
 - [ ] Training-load analytics: acute:chronic ratio, ramp rate, polarisation by HR zone
-- [ ] Scheduled background sync (launchd) so the cache is always current
+- [ ] Optional launchd job to sync even while Claude is closed (today it syncs whenever
+      the server runs, and catches up within a minute of opening Claude)

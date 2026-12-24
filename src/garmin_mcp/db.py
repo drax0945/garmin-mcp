@@ -132,6 +132,11 @@ CREATE TABLE IF NOT EXISTS sync_state (
     last_run        TEXT,
     last_status     TEXT
 );
+
+CREATE TABLE IF NOT EXISTS meta (
+    key     TEXT PRIMARY KEY,   -- history_start, auto_sync_last_run, ...
+    value   TEXT
+);
 """
 
 # Tables a person (or the model) would query. sync_state is bookkeeping.
@@ -149,7 +154,8 @@ DATA_TABLES = (
 
 def connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    # The server's background sync and tool calls share the file; wait for a writer instead of failing.
+    conn = sqlite3.connect(db_path, timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
@@ -195,6 +201,16 @@ def update_state(
             "VALUES (?, ?, ?, ?, ?)",
             (dataset, earliest, through, datetime.now(UTC).isoformat(timespec="seconds"), status),
         )
+
+
+def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def set_meta(conn: sqlite3.Connection, key: str, value: str | None) -> None:
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
 
 
 # ---------- read-only access for ad-hoc SQL ----------
