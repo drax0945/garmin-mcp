@@ -64,56 +64,61 @@ they only call something a trend if the slope stands out from day-to-day noise.
 
 ## Setup
 
-Requires [uv](https://docs.astral.sh/uv/) (Python 3.13 is pulled in automatically).
+Requires macOS or Linux, [Claude Desktop](https://claude.ai/download) (for the interactive
+dashboard) and [uv](https://docs.astral.sh/uv/), which pulls in Python 3.13 by itself:
 
 ```bash
-uv sync
+brew install uv
 ```
 
-**1. Log in once** (you type your password and MFA code in your own terminal; nothing is stored except tokens):
+**1. Log in to Garmin once.** You type your password and MFA code in your own terminal;
+only login tokens are saved, in `~/.garminconnect`:
 
 ```bash
-uv run garmin-mcp login
+uvx --from git+https://github.com/drax0945/garmin-mcp garmin-mcp login
 ```
 
-**2. That's it for data.** Once you're logged in, the server keeps the cache current on its
-own whenever Claude is open: recent days within a minute, then every year back to your
-first activity in the background. Several years can take an hour or so the first time. To
-load everything now instead (or while Claude is closed):
-
-```bash
-uv run garmin-mcp sync --all
-```
-
-To see what's cached and how far the history has loaded:
-
-```bash
-uv run garmin-mcp status
-```
-
-If Garmin rate-limits a long run, it stops and resumes later on its own; the command can
-also simply be run again.
-
-**3. Connect it to Claude.**
-
-Claude Code:
-
-```bash
-claude mcp add garmin -s user -- uv --directory /Users/anshmahapatra/Documents/garmin run garmin-mcp
-```
-
-Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json`):
+**2. Connect it to Claude Desktop.** Open
+`~/Library/Application Support/Claude/claude_desktop_config.json` (create it if it doesn't
+exist) and add the `garmin` entry under `mcpServers`, keeping anything else in the file:
 
 ```json
 {
   "mcpServers": {
     "garmin": {
-      "command": "/opt/homebrew/bin/uv",
-      "args": ["--directory", "/Users/anshmahapatra/Documents/garmin", "run", "garmin-mcp"]
+      "command": "/opt/homebrew/bin/uvx",
+      "args": ["--from", "git+https://github.com/drax0945/garmin-mcp", "garmin-mcp"]
     }
   }
 }
 ```
+
+`command` must be the full path that `which uvx` prints (Claude Desktop doesn't see your
+shell's PATH). Then quit Claude Desktop completely (Cmd+Q) and reopen it.
+
+For Claude Code instead (charts come back as images there):
+
+```bash
+claude mcp add garmin -s user -- uvx --from git+https://github.com/drax0945/garmin-mcp garmin-mcp
+```
+
+**3. That's it for data.** While Claude is open, the server keeps your data current by
+itself: recent days within a minute, then every year back to your first activity in the
+background. Several years can take an hour or so the first time. To load everything now
+instead, or to see how far it has got:
+
+```bash
+uvx --from git+https://github.com/drax0945/garmin-mcp garmin-mcp sync --all
+```
+
+```bash
+uvx --from git+https://github.com/drax0945/garmin-mcp garmin-mcp status
+```
+
+If Garmin rate-limits a long run, it stops and resumes later on its own.
+
+To update to the newest version later, add `--refresh` after `uvx` once, or run
+`uv cache clean garmin-mcp`.
 
 Then ask things like:
 
@@ -155,15 +160,17 @@ and reopen Claude Desktop so it reloads it.
 ### Try it without a Garmin account
 
 ```bash
-GARMIN_MCP_DB=/tmp/garmin-demo.db uv run garmin-mcp demo
+GARMIN_MCP_DB=/tmp/garmin-demo.db uvx --from git+https://github.com/drax0945/garmin-mcp garmin-mcp demo
 ```
 
 This writes 400 days of synthetic, Garmin-shaped data. Charts drawn from it are captioned
-as synthetic. Point the server at it with the same `GARMIN_MCP_DB`.
+as synthetic. Point the server at it with the same `GARMIN_MCP_DB` (see Configuration).
 
 ## Configuration
 
-Settings come from the environment or a `.env` in the project root (see `.env.example`):
+Settings come from environment variables. In Claude Desktop, put them in an `"env"` block
+next to `"args"`, e.g. `"env": {"GARMIN_MCP_SYNC_MINUTES": "30"}`. From a clone, a `.env`
+in the project root also works (see `.env.example`).
 
 | Variable | Default | |
 |---|---|---|
@@ -180,6 +187,17 @@ Everything stays on your machine: tokens in `~/.garminconnect`, data in `~/.garm
 refuses writes, `ATTACH` and `PRAGMA`.
 
 ## Development
+
+Work from a clone:
+
+```bash
+git clone https://github.com/drax0945/garmin-mcp && cd garmin-mcp
+uv sync
+uv run garmin-mcp login
+```
+
+Point Claude at the clone with `"command": "<path to uv>"` and
+`"args": ["--directory", "<path to the clone>", "run", "garmin-mcp"]`. Run the tests with:
 
 ```bash
 uv run pytest
