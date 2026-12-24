@@ -51,3 +51,7 @@ def interactive_login() -> None:
     )
     garmin.login(str(s.tokenstore))
     print(f"Logged in as {garmin.get_full_name()}. Tokens saved to {s.tokenstore}.")
+    print(
+        "Claude now syncs your data on its own while it's open: recent days first, then every year back to "
+        "your first activity. To load everything now instead, run `uv run garmin-mcp sync --all`."
+    )

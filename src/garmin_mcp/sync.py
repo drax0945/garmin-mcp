@@ -7,6 +7,9 @@ some values in late (sleep, HRV, training readiness). Passing `since` backfills.
 Range endpoints are read in 28-day chunks with a short pause between requests, and
 progress is saved after every chunk, so an interrupted or rate-limited sync resumes
 where it stopped.
+
+`backfill` walks the other way: from the oldest date fetched so far back to the start of
+the account's history (the oldest activity), so every year ends up in the cache.
 """
 
 from __future__ import annotations
@@ -26,6 +29,8 @@ ACTIVITY_CHUNK_DAYS = 365
 OVERLAP_DAYS = 3
 DEFAULT_FIRST_SYNC_DAYS = 365
 PAUSE_S = 0.6
+BACKFILL_PAUSE_S = 1.0  # gentler: backfills are long and nobody is waiting on them
+MAX_CHUNK_FAILURES = 3  # a chunk that keeps failing (not a rate limit) is skipped after this many tries
 
 # ---------- small helpers for defensive JSON extraction ----------
 
@@ -369,3 +374,87 @@ def sync(
             if "rate limited" in stopped:
                 break
     return report
+
+
+# ---------- full history ----------
+
+
+def history_start(client: Garmin) -> date | None:
+    """Date of the oldest activity on the account, or None if it has none (two requests)."""
+    total = client.count_activities()
+    if not total:
+        return None
+    page = client.get_activities(start=max(0, total - 20), limit=20)  # newest first, so the tail is the oldest
+    items = page if isinstance(page, list) else (page or {}).get("activityList") or []
+    dates = [d for a in items if (d := _date_from(a.get("startTimeLocal") or a.get("startTimeGMT")))]
+    return date.fromisoformat(min(dates)) if dates else None
+
+
+def backfill(
+    client: Garmin,
+    conn: sqlite3.Connection,
+    *,
+    floor: date,
+    datasets: list[str] | None = None,
+    deadline: float | None = None,
+    pause: float = BACKFILL_PAUSE_S,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """Fetch older history, chunk by chunk going back in time, until each dataset reaches `floor`.
+
+    Only datasets that already have a first sync are extended. Stops early (progress kept)
+    when Garmin rate-limits or `deadline` (a time.monotonic() value) passes; report["done"]
+    says whether everything reached the floor.
+    """
+    chosen = datasets or list(RANGE_DATASETS)
+    report: dict[str, Any] = {"floor": floor.isoformat(), "datasets": {}}
+    out_of_time = rate_limited = False
+    for name in chosen:
+        table, fetch, chunk_days = RANGE_DATASETS[name]
+        state = db.get_state(conn, name)
+        if not state or not state["earliest"]:
+            report["datasets"][name] = {"skipped": "no first sync yet"}
+            continue
+        end = date.fromisoformat(state["earliest"]) - timedelta(days=1)
+        rows_added, info = 0, {}
+        while end >= floor:
+            if deadline is not None and time.monotonic() > deadline:
+                out_of_time = True
+                break
+            start = max(floor, end - timedelta(days=chunk_days - 1))
+            try:
+                rows = fetch(client, start.isoformat(), end.isoformat())
+            except GarminConnectTooManyRequestsError:
+                rate_limited = True
+                info["error"] = f"rate limited by Garmin at {start}; will resume later"
+                break
+            except Exception as e:
+                if _note_failure(conn, name, start) < MAX_CHUNK_FAILURES:
+                    info["error"] = f"{type(e).__name__} at {start}: {e}; will retry later"
+                    break
+                info.setdefault("skipped_windows", []).append(f"{start}..{end}: {type(e).__name__}")
+                rows = []  # give up on this window so the rest of history still arrives
+            rows_added += db.upsert(conn, table, rows)
+            db.update_state(conn, name, start=start.isoformat(), end=end.isoformat())
+            log(f"  {name}: {start} → {end}  +{len(rows)} (history)")
+            end = start - timedelta(days=1)
+            time.sleep(pause)
+        info.update(rows=rows_added, earliest=(end + timedelta(days=1)).isoformat())
+        report["datasets"][name] = info
+        if rate_limited or out_of_time:
+            break
+    report["rate_limited"] = rate_limited
+    report["done"] = not rate_limited and not out_of_time and all(
+        (st := db.get_state(conn, n)) is not None and st["earliest"] and st["earliest"] <= floor.isoformat()
+        for n in chosen
+    )
+    return report
+
+
+def _note_failure(conn: sqlite3.Connection, dataset: str, start: date) -> int:
+    """Count consecutive failures of the same backfill chunk; returns the new count."""
+    key = f"backfill_fail:{dataset}"
+    prev = (db.get_meta(conn, key) or "").split("|")
+    count = int(prev[1]) + 1 if len(prev) == 2 and prev[0] == start.isoformat() else 1
+    db.set_meta(conn, key, f"{start.isoformat()}|{count}")
+    return count

@@ -11,11 +11,13 @@ from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Image, MCPServer
+from mcp.types import CallToolResult, TextContent
 from pydantic import Field
 
 from . import analytics as an
 from . import charts, db
 from .config import get_settings
+from .dashboard import apps, collect
 from .sync import ALL_DATASETS
 
 INSTRUCTIONS = """\
@@ -24,10 +26,16 @@ Start with `data_overview` to see what is synced and which metrics exist.
 Use `query_metric` / `analyze_trend` / `compare_periods` for named metrics, `list_activities`
 for workouts, `personal_records` for bests, and `run_sql` for anything else (read-only;
 every table has a `raw` JSON column usable with json_extract). Chart tools return a PNG.
-If data is missing or stale, call `sync_garmin` (incremental). Dates are YYYY-MM-DD.
+For an overall picture of all stats, use `show_dashboard`: an interactive dashboard where the client
+supports MCP Apps, otherwise a summary plus an overview image.
+The cache syncs itself in the background (recent days every ~15 minutes, plus the account's full
+history back to the first activity), so there is normally no need to call `sync_garmin`;
+`data_overview` reports sync status under `auto_sync`. Call `sync_garmin` only when the user wants
+data from the last few minutes. Dates are YYYY-MM-DD.
 """
 
-mcp = MCPServer("garmin-fitness", instructions=INSTRUCTIONS, version="0.1.0")
+# Extensions are applied when the server is built, so the dashboard tool is registered on `apps` first.
+mcp = MCPServer("garmin-fitness", instructions=INSTRUCTIONS, version="0.1.0", extensions=[apps])
 
 PeriodArg = Annotated[
     Literal["day", "week", "month", "quarter", "year"], Field(description="Bucket size for aggregation")
@@ -62,32 +70,42 @@ def _parse_date(s: str | None) -> date | None:
 def sync_garmin(
     since: Annotated[
         str | None,
-        Field(description="Backfill from this date (YYYY-MM-DD). Omit for an incremental sync."),
+        Field(description="Re-fetch from this date (YYYY-MM-DD) up to today. Omit for an incremental sync."),
     ] = None,
     datasets: Annotated[
         list[str] | None,
         Field(description=f"Subset of: {', '.join(ALL_DATASETS)}. Omit for all."),
     ] = None,
 ) -> dict[str, Any]:
-    """Pull new data from Garmin Connect into the local cache.
+    """Pull the newest data from Garmin Connect right now.
 
+    Usually unnecessary: the server syncs recent days every ~15 minutes and loads the full history in
+    the background on its own. Use this when the user wants something they recorded minutes ago.
     Incremental by default (re-fetches the last few days because Garmin fills some values late).
-    Multi-year backfills are slow and can hit Garmin's rate limit; prefer running
-    `uv run garmin-mcp sync --since YYYY-MM-DD` in a terminal for those. Progress is saved,
-    so a rate-limited sync can simply be repeated later.
     """
+    from . import autosync
     from .client import NotLoggedInError, get_client
     from .sync import sync
 
-    try:
-        client = get_client()
-    except NotLoggedInError as e:
-        return {"error": str(e)}
-    conn = _conn()
-    try:
-        return sync(client, conn, since=_parse_date(since), datasets=datasets, log=lambda _m: None)
-    finally:
-        conn.close()
+    s = get_settings()
+    with autosync.sync_lock(s.db_path) as got:
+        conn = _conn()
+        try:
+            if not got:
+                return {
+                    "status": "A background sync is running right now; it fetches recent days first, then older history.",
+                    "auto_sync": autosync.status(conn),
+                }
+            try:
+                client = get_client()
+            except NotLoggedInError as e:
+                return {"error": str(e)}
+            report = sync(client, conn, since=_parse_date(since), datasets=datasets, log=lambda _m: None)
+        finally:
+            conn.close()
+    if autosync.WORKER:  # carry on with any older history in the background
+        autosync.WORKER.trigger()
+    return report
 
 
 @mcp.tool()
@@ -101,6 +119,13 @@ def data_overview() -> dict[str, Any]:
         conn.close()
     info["metrics"] = an.metric_catalog()
     info["db_path"] = str(get_settings().db_path)
+    conn = _conn()
+    try:
+        from .autosync import status
+
+        info["auto_sync"] = status(conn)
+    finally:
+        conn.close()
     return info
 
 
@@ -397,6 +422,34 @@ def plot_activity_breakdown(
     return [{"chart_path": str(path), "data": dict(sorted(rows, key=lambda r: -r[1]))}, Image(data=png, format="png")]
 
 
+@mcp.tool(meta={"ui": {"visibility": ["app"]}}, structured_output=False)
+def dashboard_status() -> CallToolResult:
+    """Internal sync-status feed for the show_dashboard page. Not for direct use: call data_overview instead."""
+    from .dashboard import sync_info
+
+    conn = _conn()
+    try:
+        info = sync_info(conn)
+    finally:
+        conn.close()
+    return CallToolResult(content=[TextContent(type="text", text=f"Sync status: {info.get('last_status') or 'never run'}.")], structured_content=info)
+
+
+@mcp.tool(meta={"ui": {"visibility": ["app"]}}, structured_output=False)
+def dashboard_data() -> CallToolResult:
+    """Internal data feed for the show_dashboard page. Not for direct use: call show_dashboard instead."""
+    conn = _conn()
+    try:
+        data = collect(conn)
+    finally:
+        conn.close()
+    days, acts = len(data["days"]["date"]), len(data["activities"]["id"])
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Dashboard data: {days} days, {acts} activities.")],
+        structured_content=data,
+    )
+
+
 # ---------------------------------------------------------------- prompts
 
 
@@ -423,4 +476,7 @@ def training_block_report(start_date: str, end_date: str, activity_type: str = "
 
 
 def run() -> None:
+    from .autosync import start_background
+
+    start_background()
     mcp.run()
