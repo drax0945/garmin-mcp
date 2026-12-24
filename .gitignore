@@ -1,0 +1,23 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Secrets and local data — never commit
+.env
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+data/
+.garminconnect/
+garmin_tokens.json
+
+# IDE
+.idea/

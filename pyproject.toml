@@ -1,0 +1,29 @@
+[project]
+name = "garmin-mcp"
+version = "0.1.0"
+description = "MCP server to query, trend and visualize your Garmin Connect fitness history"
+authors = [
+    { name = "Ansh Mahapatra", email = "86431069+Drax0945@users.noreply.github.com" }
+]
+requires-python = ">=3.13"
+readme = "README.md"
+dependencies = [
+    "curl-cffi>=0.17.1",
+    "garminconnect>=0.3.23",
+    "matplotlib>=3.11.2",
+    "mcp[cli]>=2.4.1",
+    "pandas>=3.1.2",
+    "python-dotenv>=1.2.4",
+]
+
+[project.scripts]
+garmin-mcp = "garmin_mcp:main"
+
+[build-system]
+requires = ["uv_build>=0.12.19,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
